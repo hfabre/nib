@@ -96,3 +96,26 @@ func TestDialUsesDistinctControlSocketPerHost(t *testing.T) {
 		t.Fatal("no control socket configured, so every save would re-authenticate")
 	}
 }
+
+// The failure this guards against: once the editor owns the terminal, an ssh
+// prompt is invisible and swallows the keyboard, so saving must be incapable of
+// prompting. Everything after the initial connection therefore runs with
+// BatchMode, and the connection itself must outlive an editing session rather
+// than expiring under it.
+func TestOperationsAfterConnectCannotPrompt(t *testing.T) {
+	s := Dial("box")
+	args := s.ssh("/bin/sh", "-s").Args
+
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "BatchMode=yes") {
+		t.Fatalf("a save could prompt into a raw-mode terminal: %v", args)
+	}
+	if !strings.Contains(joined, "ControlMaster=no") {
+		t.Fatalf("this could open its own connection and authenticate again: %v", args)
+	}
+	// ControlPersist would let the shared connection expire mid-edit, which is
+	// what caused the mid-session passphrase prompts.
+	if strings.Contains(joined, "ControlPersist") {
+		t.Fatalf("connection can expire during an edit: %v", args)
+	}
+}

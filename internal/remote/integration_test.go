@@ -32,7 +32,7 @@ func stubSSHWith(t *testing.T, loginShell string) {
 	dir := t.TempDir()
 	script := "#!/bin/sh\n" +
 		"# Skip ssh's own options and the host, exactly up to the -- separator.\n" +
-		"while [ \"$1\" != \"--\" ]; do shift; done\n" +
+		"while [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n" +
 		"shift 2\n" +
 		"# Real ssh joins the remaining words and hands them to the login shell.\n" +
 		"exec " + loginShell + " -c \"$*\"\n"

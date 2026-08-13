@@ -10,10 +10,12 @@ import (
 	"bytes"
 	"crypto/rand"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // missingCode is the exit status the probe uses for "file is not there", kept
@@ -23,16 +25,45 @@ const missingCode = 66
 type Session struct {
 	host string
 	ctl  string // ControlPath socket, so one authentication covers every command
+
+	once    sync.Once
+	connErr error
 }
 
-// Dial prepares a session. Nothing connects until the first command; the shared
-// control socket means a password or passphrase is asked for once, during the
-// initial fetch, rather than later when the editor owns the screen and a prompt
-// would be invisible.
+// Dial prepares a session. Nothing connects until the first command, which is
+// the initial fetch — deliberately, because that happens before the editor
+// takes the terminal, so it is the only safe moment to ask for a passphrase.
 func Dial(host string) *Session {
 	sock := filepath.Join(os.TempDir(),
 		fmt.Sprintf("nib-%s-%d", sanitise(host), os.Getpid()))
 	return &Session{host: host, ctl: sock}
+}
+
+// connect opens a background master connection that lives for the whole
+// session. This is the only command allowed to be interactive, and it runs
+// before the editor takes over the terminal, so a passphrase prompt behaves
+// normally.
+//
+// `-f` backgrounds ssh only after authentication succeeds, so Run returning
+// means the connection is up. `-N` runs no remote command.
+func (s *Session) connect() error {
+	s.once.Do(func() {
+		cmd := exec.Command("ssh", "-f", "-N", "-M",
+			"-o", "ControlPath="+s.ctl,
+			"--", s.host)
+
+		// stderr goes to the terminal so prompts and warnings are visible, and
+		// is captured at the same time so a failure can be reported properly.
+		var errBuf bytes.Buffer
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stderr
+		cmd.Stderr = io.MultiWriter(os.Stderr, &errBuf)
+
+		if err := cmd.Run(); err != nil {
+			s.connErr = fmt.Errorf("ssh %s: %s", s.host, firstLine(errBuf.String(), err))
+		}
+	})
+	return s.connErr
 }
 
 func (s *Session) Close() {
@@ -40,21 +71,26 @@ func (s *Session) Close() {
 		return
 	}
 	// Best effort: tell the master to exit so no socket is left behind.
-	exec.Command("ssh", "-o", "ControlPath="+s.ctl, "-O", "exit", s.host).Run()
+	exec.Command("ssh", "-O", "exit", "-o", "ControlPath="+s.ctl, "--", s.host).Run()
 	os.Remove(s.ctl)
 }
 
-// ssh runs a remote command.
+// ssh runs a remote command over the master connection.
 //
 // Whatever is passed here is reassembled by ssh into one string and handed to
 // the user's *login* shell on the far side, which may be fish, csh or anything
 // else. So only simple commands with no metacharacters may be sent: shell
 // syntax belongs in a script piped to `sh` on stdin, never in this argument.
+//
+// BatchMode is essential rather than a nicety. By the time these run the editor
+// owns the terminal, so an ssh prompt would be invisible and would swallow the
+// keyboard. BatchMode makes ssh fail immediately instead, which surfaces as a
+// save error the user can act on.
 func (s *Session) ssh(remoteCmd ...string) *exec.Cmd {
 	args := []string{
-		"-o", "ControlMaster=auto",
 		"-o", "ControlPath=" + s.ctl,
-		"-o", "ControlPersist=60s",
+		"-o", "ControlMaster=no",
+		"-o", "BatchMode=yes",
 		"--", s.host,
 	}
 	return exec.Command("ssh", append(args, remoteCmd...)...)
@@ -63,9 +99,11 @@ func (s *Session) ssh(remoteCmd ...string) *exec.Cmd {
 // Fetch reads the remote file. A file that does not exist yet is reported with
 // exists=false rather than as an error, so a new file can be created.
 func (s *Session) Fetch(path string) (data []byte, exists bool, err error) {
+	if err := s.connect(); err != nil {
+		return nil, false, err
+	}
 	// `sh -s` reads the script from stdin, so the login shell only ever sees
-	// two harmless words. ssh still prompts for a passphrase on /dev/tty, not
-	// stdin, so occupying stdin here does not break authentication.
+	// two harmless words.
 	cmd := s.ssh("/bin/sh", "-s")
 	cmd.Stdin = strings.NewReader(fetchScript(path))
 	var out, errBuf bytes.Buffer
@@ -93,6 +131,9 @@ func (s *Session) Fetch(path string) (data []byte, exists bool, err error) {
 // things — the content, then the script — and both reuse the shared connection,
 // so neither re-authenticates.
 func (s *Session) Push(path string, data []byte) error {
+	if err := s.connect(); err != nil {
+		return err
+	}
 	staging := stagingPath()
 
 	// `dd of=<path>` takes its destination as an argument rather than through a
@@ -103,8 +144,7 @@ func (s *Session) Push(path string, data []byte) error {
 	var upErr bytes.Buffer
 	up.Stderr = &upErr
 	if err := up.Run(); err != nil {
-		return fmt.Errorf("ssh %s: staging upload failed: %s",
-			s.host, firstLine(upErr.String(), err))
+		return fmt.Errorf("ssh %s: %s", s.host, firstLine(upErr.String(), err))
 	}
 
 	fin := s.ssh("/bin/sh", "-s")
