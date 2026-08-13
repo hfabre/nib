@@ -88,10 +88,15 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir -p dist
+          # Asset names carry no version, so the download URLs never change:
+          #   .../releases/latest/download/nib-linux-amd64   (newest tag)
+          #   .../releases/download/nightly/nib-linux-amd64  (newest commit)
+          # Which build you actually have is answered by `nib --version`, which
+          # is stamped below with the tag or the commit it came from.
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             goos=${target%/*}
             goarch=${target#*/}
-            out="dist/nib-${VERSION}-${goos}-${goarch}"
+            out="dist/nib-${goos}-${goarch}"
             if [ "$goos" = windows ]; then
               out="${out}.exe"
             fi
@@ -140,7 +145,13 @@ jobs:
             --notes "$(cat <<'EOF'
           Download the binary for your platform, make it executable, and put it on your PATH.
 
-          Verify with `sha256sum -c SHA256SUMS`.
+          The asset names are stable, so this URL always resolves to the newest
+          tagged release:
+
+              https://github.com/hfabre/nib/releases/latest/download/nib-linux-amd64
+
+          Check what you have with `nib --version`, and verify a download with
+          `sha256sum -c SHA256SUMS`.
 
           Windows builds are provided but have never been run by hand — they are
           only known to compile and to pass the test suite in CI.
@@ -161,10 +172,13 @@ jobs:
             --title "Nightly build" \
             --target "$GITHUB_SHA" \
             --notes "$(cat <<'EOF'
-          Built from the latest commit on main. Replaced on every push, so the
-          download links always point at the most recent build.
+          Built from the latest commit on main. Replaced on every push, and the
+          asset names never change, so this URL always gives the newest build:
 
-          Verify with `sha256sum -c SHA256SUMS`.
+              https://github.com/hfabre/nib/releases/download/nightly/nib-linux-amd64
+
+          `nib --version` reports the exact commit this was built from.
+          Verify a download with `sha256sum -c SHA256SUMS`.
 
           Windows builds are provided but have never been run by hand — they are
           only known to compile and to pass the test suite in CI.

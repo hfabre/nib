@@ -20,10 +20,24 @@ Cross-compiles with no toolchain setup:
 GOOS=linux GOARCH=amd64 go build -o nib-linux ./cmd/nib
 ```
 
-Or download a prebuilt binary from [Releases](../../releases): a version tag
-publishes a normal release, and every push to `main` replaces a rolling
-`nightly` pre-release. Verify a download with `sha256sum -c SHA256SUMS`, and
-check what you have with `nib --version`.
+Or download a prebuilt binary. Asset names carry no version, so these URLs are
+stable and always resolve to the newest build:
+
+```sh
+# newest tagged release
+curl -fL -o nib https://github.com/hfabre/nib/releases/latest/download/nib-linux-amd64
+
+# newest commit on main
+curl -fL -o nib https://github.com/hfabre/nib/releases/download/nightly/nib-linux-amd64
+```
+
+Substitute `linux-arm64`, `darwin-arm64`, `darwin-amd64`, `windows-amd64.exe` or
+`windows-arm64.exe` as needed. `latest` skips the nightly pre-release, so it only
+ever points at a tagged version.
+
+The version is stamped into the binary rather than the filename, so
+`nib --version` reports the tag or the exact commit a nightly came from. Verify
+a download against the `SHA256SUMS` published alongside it.
 
 **Windows has never been run by hand.** It compiles and the test suite passes
 there in CI, and that is the entire extent of the evidence. macOS and Linux are
