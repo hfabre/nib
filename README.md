@@ -39,6 +39,35 @@ The version is stamped into the binary rather than the filename, so
 `nib --version` reports the tag or the exact commit a nightly came from. Verify
 a download against the `SHA256SUMS` published alongside it.
 
+### NixOS
+
+The binary is statically linked, so no `autoPatchelf` or interpreter fixing is
+needed — just install it. Pin a tag and its hash:
+
+```nix
+let
+  nib = pkgs.stdenv.mkDerivation {
+    pname = "nib";
+    version = "0.1.0";
+    src = pkgs.fetchurl {
+      url = "https://github.com/hfabre/nib/releases/download/0.1.0/nib-linux-amd64";
+      hash = "sha256-...";   # nix-prefetch-url the line above
+    };
+    dontUnpack = true;
+    installPhase = "install -Dm755 $src $out/bin/nib";
+  };
+in
+{
+  environment.systemPackages = [ nib ];
+  environment.variables.EDITOR = "nib";
+}
+```
+
+Pin a **tag**, not `nightly`: a pinned hash and a URL whose content moves are a
+contradiction, and Nix will either serve the stale cached copy or fail on
+mismatch. Bumping the version is a two-line edit when you actually want a newer
+build.
+
 **Windows has never been run by hand.** It compiles and the test suite passes
 there in CI, and that is the entire extent of the evidence. macOS and Linux are
 used daily. The keyboard handling in particular is tuned to what a real terminal
