@@ -4,23 +4,39 @@ package remote
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 )
 
-// stubSSH puts a fake ssh on PATH that runs the remote command locally, so the
-// real Fetch and Push code paths can be exercised without a server.
-func stubSSH(t *testing.T) {
+// stubSSH puts a fake ssh on PATH that behaves like the real one: it joins the
+// remote command back into a single string and runs it through a login shell.
+// That is what makes remote shell syntax matter, so the stub has to do it too.
+func stubSSH(t *testing.T) { stubSSHWith(t, "sh") }
+
+// stubSSHFish is the regression test for the real failure: a login shell that
+// is not POSIX. `if [ -f x ]; then ...; fi` is a syntax error in fish, so any
+// shell syntax smuggled into the ssh command line breaks there.
+func stubSSHFish(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("fish"); err != nil {
+		t.Skip("fish not installed")
+	}
+	stubSSHWith(t, "fish")
+}
+
+func stubSSHWith(t *testing.T, loginShell string) {
 	t.Helper()
 	dir := t.TempDir()
 	script := "#!/bin/sh\n" +
-		"# ignore ssh's options and host; the command is the last argument\n" +
-		"for a in \"$@\"; do cmd=\"$a\"; done\n" +
-		"exec sh -c \"$cmd\"\n"
-	path := filepath.Join(dir, "ssh")
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		"# Skip ssh's own options and the host, exactly up to the -- separator.\n" +
+		"while [ \"$1\" != \"--\" ]; do shift; done\n" +
+		"shift 2\n" +
+		"# Real ssh joins the remaining words and hands them to the login shell.\n" +
+		"exec " + loginShell + " -c \"$*\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -164,5 +180,58 @@ func TestFetchReportsConnectionFailure(t *testing.T) {
 	}
 	if got := err.Error(); !strings.Contains(got, "Connection refused") {
 		t.Fatalf("error should surface ssh's own message, got %q", got)
+	}
+}
+
+// The bug this guards against: ssh hands the remote command to the user's login
+// shell, and `if [ -f x ]; then ...; fi` is a syntax error in fish. Shell syntax
+// must therefore travel to `sh` on stdin, never on the ssh command line.
+func TestWorksWhenLoginShellIsNotPosix(t *testing.T) {
+	stubSSHFish(t)
+
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "compose.yml")
+	if err := os.WriteFile(existing, []byte("services:\n  web:\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	beforeIno := inodeOf(t, existing)
+
+	data, exists, err := Dial("box").Fetch(existing)
+	if err != nil {
+		t.Fatalf("fetch under fish: %v", err)
+	}
+	if !exists || string(data) != "services:\n  web:\n" {
+		t.Fatalf("exists=%v data=%q", exists, data)
+	}
+
+	if err := Dial("box").Push(existing, []byte("services:\n  web:\n    image: nginx\n")); err != nil {
+		t.Fatalf("push under fish: %v", err)
+	}
+	got, _ := os.ReadFile(existing)
+	if string(got) != "services:\n  web:\n    image: nginx\n" {
+		t.Fatalf("got %q", got)
+	}
+	if inodeOf(t, existing) != beforeIno {
+		t.Fatal("inode changed, so mode and owner were not preserved")
+	}
+
+	// A missing file must still be detected, not reported as a shell error.
+	if _, exists, err := Dial("box").Fetch(filepath.Join(dir, "nope.yml")); err != nil || exists {
+		t.Fatalf("missing file under fish: exists=%v err=%v", exists, err)
+	}
+}
+
+// No staging file may survive a successful push, on any login shell.
+func TestPushLeavesNoStagingFile(t *testing.T) {
+	stubSSH(t)
+	p := filepath.Join(t.TempDir(), "f.conf")
+	os.WriteFile(p, []byte("old\n"), 0o644)
+
+	if err := Dial("box").Push(p, []byte("new\n")); err != nil {
+		t.Fatal(err)
+	}
+	leftovers, _ := filepath.Glob("/tmp/nib-upload-*")
+	if len(leftovers) > 0 {
+		t.Fatalf("staging files left behind: %v", leftovers)
 	}
 }

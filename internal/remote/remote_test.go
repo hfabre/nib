@@ -41,23 +41,40 @@ func TestFetchScriptReportsMissingFileDistinctly(t *testing.T) {
 	}
 }
 
-// Writing back must stage remotely first, then copy through the existing file
-// so mode, owner and hard links survive. mv or scp would replace the inode.
-func TestPushScriptStagesThenCopiesInPlace(t *testing.T) {
-	s := pushScript("/etc/nginx/nginx.conf")
+// Writing back must copy through the existing file so mode, owner and hard
+// links survive. mv or scp would replace the inode.
+func TestInstallScriptCopiesInPlace(t *testing.T) {
+	s := installScript("/tmp/nib-upload-abc", "/etc/nginx/nginx.conf")
 
-	if !strings.Contains(s, "mktemp") {
-		t.Fatalf("no staging step, a dropped link could truncate the file: %s", s)
-	}
 	if strings.Contains(s, "mv ") {
 		t.Fatalf("mv would replace the inode and lose mode and owner: %s", s)
 	}
-	if !strings.Contains(s, `cat "$t" > '/etc/nginx/nginx.conf'`) {
+	if !strings.Contains(s, `cat -- '/tmp/nib-upload-abc' > '/etc/nginx/nginx.conf'`) {
 		t.Fatalf("does not write through the existing file: %s", s)
 	}
-	// The target is only touched once the content is fully on the far side.
-	if strings.Index(s, "cat > ") > strings.Index(s, "cat \"$t\"") {
-		t.Fatalf("stages after overwriting, defeating the point: %s", s)
+	// The staging file must go even when the copy fails, and the copy's status
+	// must be what the script reports, not rm's.
+	if !strings.Contains(s, "rm -f -- '/tmp/nib-upload-abc'") {
+		t.Fatalf("leaves the staging file behind: %s", s)
+	}
+	if !strings.Contains(s, "exit $status") {
+		t.Fatalf("reports rm's status instead of the copy's: %s", s)
+	}
+}
+
+// The staging path is embedded in an ssh command line that some unknown login
+// shell will parse, so it must contain nothing any shell treats specially.
+func TestStagingPathNeedsNoQuoting(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 50; i++ {
+		p := stagingPath()
+		if strings.ContainsAny(p, " \t'\"$`\\*?[]{}();&|<>~#!\n") {
+			t.Fatalf("staging path needs quoting: %q", p)
+		}
+		seen[p] = true
+	}
+	if len(seen) < 50 {
+		t.Fatal("staging paths collide, so concurrent saves could clobber each other")
 	}
 }
 
