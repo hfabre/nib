@@ -3,6 +3,7 @@ package buffer
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -249,9 +250,14 @@ func TestSavePreservesModeAndCRLF(t *testing.T) {
 	if string(got) != "aX\r\nb\r\n" {
 		t.Fatalf("got %q", got)
 	}
-	fi, _ := os.Stat(path)
-	if fi.Mode().Perm() != 0o755 {
-		t.Fatalf("mode = %v", fi.Mode().Perm())
+	// Windows has no Unix permission bits: Chmod there only toggles the
+	// read-only flag, so every file reports 0666 and the assertion is
+	// meaningless. The CRLF half of this test still matters on Windows.
+	if runtime.GOOS != "windows" {
+		fi, _ := os.Stat(path)
+		if fi.Mode().Perm() != 0o755 {
+			t.Fatalf("mode = %v", fi.Mode().Perm())
+		}
 	}
 }
 
