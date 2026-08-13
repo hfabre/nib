@@ -1,0 +1,168 @@
+//go:build !windows
+
+package remote
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+// stubSSH puts a fake ssh on PATH that runs the remote command locally, so the
+// real Fetch and Push code paths can be exercised without a server.
+func stubSSH(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"# ignore ssh's options and host; the command is the last argument\n" +
+		"for a in \"$@\"; do cmd=\"$a\"; done\n" +
+		"exec sh -c \"$cmd\"\n"
+	path := filepath.Join(dir, "ssh")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func inodeOf(t *testing.T, path string) uint64 {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Sys().(*syscall.Stat_t).Ino
+}
+
+func TestFetchReadsRemoteFile(t *testing.T) {
+	stubSSH(t)
+	p := filepath.Join(t.TempDir(), "nginx.conf")
+	os.WriteFile(p, []byte("server {\n  listen 80;\n}\n"), 0o644)
+
+	data, exists, err := Dial("box").Fetch(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists {
+		t.Fatal("existing file reported as missing")
+	}
+	if string(data) != "server {\n  listen 80;\n}\n" {
+		t.Fatalf("got %q", data)
+	}
+}
+
+func TestFetchMissingFileIsNotAnError(t *testing.T) {
+	stubSSH(t)
+	p := filepath.Join(t.TempDir(), "nope.conf")
+
+	_, exists, err := Dial("box").Fetch(p)
+	if err != nil {
+		t.Fatalf("missing file should not be an error: %v", err)
+	}
+	if exists {
+		t.Fatal("reported a file that is not there")
+	}
+}
+
+// The reason Push streams through cat instead of using scp or mv: a config
+// file's mode, owner and inode must survive an edit.
+func TestPushPreservesModeAndInode(t *testing.T) {
+	stubSSH(t)
+	p := filepath.Join(t.TempDir(), "app.conf")
+	if err := os.WriteFile(p, []byte("old\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	beforeIno := inodeOf(t, p)
+
+	if err := Dial("box").Push(p, []byte("new content\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := os.ReadFile(p)
+	if string(got) != "new content\n" {
+		t.Fatalf("content %q", got)
+	}
+	fi, _ := os.Stat(p)
+	if fi.Mode().Perm() != 0o640 {
+		t.Fatalf("mode became %v, want 0640", fi.Mode().Perm())
+	}
+	if got := inodeOf(t, p); got != beforeIno {
+		t.Fatalf("inode changed (%d -> %d): hard links and ACLs would be lost",
+			beforeIno, got)
+	}
+}
+
+// A symlinked config must still be a symlink afterwards, pointing at a target
+// that received the edit.
+func TestPushThroughSymlinkKeepsTheLink(t *testing.T) {
+	stubSSH(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "available.conf")
+	link := filepath.Join(dir, "enabled.conf")
+	os.WriteFile(target, []byte("old\n"), 0o644)
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+
+	if err := Dial("box").Push(link, []byte("new\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	fi, _ := os.Lstat(link)
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("the symlink was replaced by a regular file")
+	}
+	got, _ := os.ReadFile(target)
+	if string(got) != "new\n" {
+		t.Fatalf("target holds %q", got)
+	}
+}
+
+func TestPushCreatesFileThatDoesNotExistYet(t *testing.T) {
+	stubSSH(t)
+	p := filepath.Join(t.TempDir(), "brand-new.yml")
+
+	if err := Dial("box").Push(p, []byte("a: 1\n")); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(p)
+	if string(got) != "a: 1\n" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// Paths that look like shell syntax must be treated as filenames.
+func TestPathsWithShellMetacharactersRoundTrip(t *testing.T) {
+	stubSSH(t)
+	dir := t.TempDir()
+	for _, name := range []string{"a b.conf", "it's.conf", "a;b.conf", "a$(x).conf"} {
+		p := filepath.Join(dir, name)
+		if err := Dial("box").Push(p, []byte("ok\n")); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		data, exists, err := Dial("box").Fetch(p)
+		if err != nil || !exists {
+			t.Fatalf("%s: exists=%v err=%v", name, exists, err)
+		}
+		if string(data) != "ok\n" {
+			t.Fatalf("%s: got %q", name, data)
+		}
+	}
+}
+
+func TestFetchReportsConnectionFailure(t *testing.T) {
+	dir := t.TempDir()
+	// An ssh that always fails, as if the host were unreachable.
+	os.WriteFile(filepath.Join(dir, "ssh"),
+		[]byte("#!/bin/sh\necho 'ssh: connect to host box port 22: Connection refused' >&2\nexit 255\n"), 0o755)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	_, _, err := Dial("box").Fetch("/etc/hosts")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if got := err.Error(); !strings.Contains(got, "Connection refused") {
+		t.Fatalf("error should surface ssh's own message, got %q", got)
+	}
+}

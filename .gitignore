@@ -1,0 +1,7 @@
+# build output
+/nib
+/nib-*
+/keydump
+
+# produced by cmd/keydump when probing a terminal
+keydump.log

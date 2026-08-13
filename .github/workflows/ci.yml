@@ -1,0 +1,172 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [ main ]
+    tags: [ "[0-9]*" ]
+
+permissions:
+  contents: read
+
+jobs:
+  vet:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l ./cmd ./internal)
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+  # The editor is developed on macOS and used on Linux; Windows has never been
+  # exercised by hand, so running the suite there is the only signal we get.
+  # fail-fast is off so one platform failing still reports the others.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest, windows-latest ]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        run: go test ./...
+
+  # Cross-compiles every target from one Linux runner: with CGO disabled the Go
+  # toolchain needs no per-platform machine, so this is one job rather than a
+  # matrix of runners.
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # so the nightly version string can name the commit
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Derive version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=nightly-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build every target
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            goos=${target%/*}
+            goarch=${target#*/}
+            out="dist/nib-${VERSION}-${goos}-${goarch}"
+            if [ "$goos" = windows ]; then
+              out="${out}.exe"
+            fi
+            echo "building $out"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build \
+              -trimpath \
+              -ldflags="-s -w -X main.version=${VERSION}" \
+              -o "$out" ./cmd/nib
+          done
+          cd dist && sha256sum * > SHA256SUMS
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: binaries
+          path: dist/
+          if-no-files-found: error
+
+  # Publishes the binaries once the rest of CI is green. A version tag
+  # (`git tag 1.2.3 && git push --tags`) makes a normal release; a push to main
+  # replaces the rolling `nightly` pre-release. Never on pull requests.
+  release:
+    runs-on: ubuntu-latest
+    needs: [ vet, test, build ]
+    if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: binaries
+          path: dist
+
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          gh release create "$tag" dist/* \
+            --title "$tag" \
+            --notes "$(cat <<'EOF'
+          Download the binary for your platform, make it executable, and put it on your PATH.
+
+          Verify with `sha256sum -c SHA256SUMS`.
+
+          Windows builds are provided but have never been run by hand — they are
+          only known to compile and to pass the test suite in CI.
+          EOF
+          )"
+
+      # The nightly tag has to move to the new commit, and a release cannot be
+      # retargeted in place, so the old one is removed first.
+      - name: Replace nightly pre-release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete nightly --yes --cleanup-tag || true
+          gh release create nightly dist/* \
+            --prerelease \
+            --title "Nightly build" \
+            --target "$GITHUB_SHA" \
+            --notes "$(cat <<'EOF'
+          Built from the latest commit on main. Replaced on every push, so the
+          download links always point at the most recent build.
+
+          Verify with `sha256sum -c SHA256SUMS`.
+
+          Windows builds are provided but have never been run by hand — they are
+          only known to compile and to pass the test suite in CI.
+          EOF
+          )"
