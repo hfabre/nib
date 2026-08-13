@@ -272,6 +272,10 @@ columns (what the screen uses, where a tab is up to 4 cells and a CJK rune is
 2). `internal/editor/width.go` is the only place that converts between the last
 two.
 
+## License
+
+MIT — see [LICENSE](LICENSE).
+
 [osc52]: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Operating-System-Commands
 [chroma]: https://github.com/alecthomas/chroma
 [kitty]: https://sw.kovidgoyal.net/kitty/keyboard-protocol/
