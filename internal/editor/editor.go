@@ -416,14 +416,19 @@ func (e *Editor) resetGoal() {
 func (e *Editor) moveVert(delta int, extend bool) {
 	goal := e.goal
 	line := e.cur.Line + delta
-	if line < 0 {
-		line = 0
-	}
-	if line >= e.buf.NumLines() {
-		line = e.buf.NumLines() - 1
-	}
 
-	e.cur = buffer.Pos{Line: line, Col: idxAtCol(e.runes(line), goal, e.indent.width)}
+	// Moving past either end of the buffer lands on the edge of the line
+	// instead of the goal column, so shift+down at the bottom takes the whole
+	// last line rather than stopping under the cursor.
+	switch {
+	case line < 0:
+		e.cur = buffer.Pos{Line: 0, Col: 0}
+	case line >= e.buf.NumLines():
+		last := e.buf.NumLines() - 1
+		e.cur = buffer.Pos{Line: last, Col: e.buf.LineLen(last)}
+	default:
+		e.cur = buffer.Pos{Line: line, Col: idxAtCol(e.runes(line), goal, e.indent.width)}
+	}
 	if !extend {
 		e.anchor = e.cur
 	}

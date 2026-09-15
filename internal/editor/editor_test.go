@@ -287,3 +287,27 @@ func TestMouseDragExtendsSelection(t *testing.T) {
 		t.Fatalf("selected %q", got)
 	}
 }
+
+// Extending the selection past the last line takes the rest of that line, so
+// shift+down at the bottom never stops under the cursor's column.
+func TestMoveVertPastEndsLandsOnLineEdge(t *testing.T) {
+	e := newTestEditor(t, "aaaa\nbbbbbbbb")
+	e.cur = buffer.Pos{Line: 0, Col: 2}
+	e.anchor = e.cur
+	e.resetGoal()
+
+	e.handle(key(term.CodeDown, term.ModShift))
+	e.handle(key(term.CodeDown, term.ModShift))
+	if want := (buffer.Pos{Line: 1, Col: 8}); e.cur != want {
+		t.Fatalf("after shift+down at the bottom, cur = %+v, want %+v", e.cur, want)
+	}
+
+	e.handle(key(term.CodeUp, term.ModShift))
+	e.handle(key(term.CodeUp, term.ModShift))
+	if want := (buffer.Pos{Line: 0, Col: 0}); e.cur != want {
+		t.Fatalf("after shift+up at the top, cur = %+v, want %+v", e.cur, want)
+	}
+	if e.anchor != (buffer.Pos{Line: 0, Col: 2}) {
+		t.Fatalf("anchor moved: %+v", e.anchor)
+	}
+}
